@@ -1,0 +1,11 @@
+{
+  "package": "@johorionmagpie-phanthycode",
+  "name": "PhanthyCode 云端",
+  "providers": [
+    "phanthycode"
+  ],
+  "summary": {
+    "en": "A PhanthyCode account is all it takes to reach code.phanthy.com — catalog, credit quota and device-key signing ship inside the plugin, no desktop client involved.",
+    "zh": "一个 PhanthyCode 账号就能用 code.phanthy.com：目录、积分额度与设备密钥签名随插件走，不依赖桌面端。"
+  }
+}

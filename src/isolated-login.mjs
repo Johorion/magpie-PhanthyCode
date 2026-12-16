@@ -1,21 +1,23 @@
 import { spawn as nodeSpawn } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir as osTmpdir } from "node:os"
 import { join } from "node:path"
 
 import { findBrowser } from "./browser-login.mjs"
+import { prepareBrowserPage } from "./browser-runtime.mjs"
 
 const TEMP_PREFIX = "phanthy-isolated-login-"
-const STARTUP_TIMEOUT_MS = 5_000
+const STARTUP_TIMEOUT_MS = 20_000
 const CLOSE_TIMEOUT_MS = 3_000
-const PROFILE_READY_MS = 3_000
-const PROFILE_POLL_MS = 50
+const PORT_POLL_MS = 120
+const CHILD_EXIT_GRACE_MS = 1_500
 
 const REQUIRED_FLAGS = [
   "--no-first-run",
   "--no-default-browser-check",
   "--disable-extensions",
   "--disable-background-networking",
+  "--exclude-switches=enable-automation",
 ]
 
 const DAILY_PROFILE_PATTERNS = [
@@ -74,7 +76,17 @@ export function buildIsolatedArgs({ userDataDir, url } = {}) {
   if (typeof url !== "string" || url.trim() === "") {
     throw new TypeError("buildIsolatedArgs: 需要 url")
   }
-  return [`--user-data-dir=${userDataDir}`, ...REQUIRED_FLAGS, url]
+  return [`--user-data-dir=${userDataDir}`, "--remote-debugging-port=0", ...REQUIRED_FLAGS, url]
+}
+
+function readDebugPort(portFile, readFile) {
+  try {
+    const [portLine = "", socketLine = ""] = String(readFile(portFile, "utf8")).split(/\r?\n/)
+    const port = Number(portLine)
+    return Number.isInteger(port) && port > 0 && socketLine.trim() ? port : 0
+  } catch {
+    return 0
+  }
 }
 
 export async function launchIsolatedLogin(options = {}) {
@@ -89,9 +101,9 @@ export async function launchIsolatedLogin(options = {}) {
     env = process.env,
     startupTimeoutMs = STARTUP_TIMEOUT_MS,
     closeTimeoutMs = CLOSE_TIMEOUT_MS,
-    verifyProfile = true,
-    exists = existsSync,
-    profileReadyMs = PROFILE_READY_MS,
+    childExitGraceMs = CHILD_EXIT_GRACE_MS,
+    readFile = readFileSync,
+    preparePage = prepareBrowserPage,
     signal,
   } = options
 
@@ -102,14 +114,17 @@ export async function launchIsolatedLogin(options = {}) {
     userDataDir: null,
     args: [],
     child: null,
-    exited: false,
+    childExited: false,
     closed: false,
+    port: 0,
+    stealthPage: null,
   }
   const closeResult = { killed: false, removedDir: false }
   let dirRemoved = false
   let dirKept = false
-  let startupTimer = null
   let startSettled = false
+  let pollTimer = null
+  let pollResolve = null
   let resolveStart = () => {}
   let resolveExit = () => {}
   const startPromise = new Promise((resolve) => {
@@ -119,11 +134,20 @@ export async function launchIsolatedLogin(options = {}) {
     resolveExit = resolve
   })
 
+  function cancelPoll() {
+    if (pollTimer !== null) {
+      stopTimer(pollTimer)
+      pollTimer = null
+    }
+    const release = pollResolve
+    pollResolve = null
+    release?.()
+  }
+
   function settleStart(result) {
     if (startSettled) return
     startSettled = true
-    stopTimer(startupTimer)
-    startupTimer = null
+    cancelPoll()
     resolveStart(result)
   }
 
@@ -139,45 +163,48 @@ export async function launchIsolatedLogin(options = {}) {
     return true
   }
 
+  function pollSleep(ms) {
+    return new Promise((resolve) => {
+      pollResolve = resolve
+      pollTimer = startTimer(() => {
+        pollTimer = null
+        pollResolve = null
+        resolve()
+      }, ms)
+    })
+  }
+
   function onExit() {
-    if (state.exited) return
-    state.exited = true
+    if (state.childExited) return
+    state.childExited = true
     resolveExit()
+  }
+
+  function fail(message) {
+    if (startSettled) return
+    state.ok = false
+    state.error = message
+    try {
+      state.child?.kill?.()
+    } catch {}
     removeTempDir()
+    settleStart({ ok: false, error: message })
   }
 
   function onError(error) {
-    const message = `启动浏览器失败：${errorText(error)}`
-    state.error = message
-    if (!startSettled) {
-      try {
-        state.child?.kill?.()
-      } catch {}
-      removeTempDir()
-      settleStart({ ok: false, error: message })
+    if (startSettled) {
+      void close()
       return
     }
-    void close()
-  }
-
-  function onSpawn() {
-    if (startSettled) return
-    state.ok = true
-    settleStart({ ok: true })
+    fail(`启动浏览器失败：${errorText(error)}`)
   }
 
   function onAbort() {
-    const message = "登录启动已取消"
-    if (!startSettled) {
-      state.error = message
-      try {
-        state.child?.kill?.()
-      } catch {}
-      removeTempDir()
-      settleStart({ ok: false, error: message })
+    if (startSettled) {
+      void close()
       return
     }
-    void close()
+    fail("登录启动已取消")
   }
 
   async function waitExit(ms) {
@@ -192,25 +219,34 @@ export async function launchIsolatedLogin(options = {}) {
     }
   }
 
-  async function sleep(ms) {
-    await new Promise((resolve) => {
-      startTimer(resolve, ms)
-    })
-  }
-
-  async function waitForProfile() {
-    if (!verifyProfile) return true
-    const marker = join(String(state.userDataDir ?? ""), "Local State")
-    const deadline = Date.now() + profileReadyMs
-    for (;;) {
-      try {
-        if (exists(marker)) return true
-      } catch {}
-      if (state.exited) return false
-      const left = deadline - Date.now()
-      if (left <= 0) return false
-      await sleep(Math.min(PROFILE_POLL_MS, left))
+  async function waitForDebugPort() {
+    const portFile = join(String(state.userDataDir ?? ""), "DevToolsActivePort")
+    const deadline = Date.now() + startupTimeoutMs
+    let childExitAt = 0
+    while (!startSettled && Date.now() < deadline) {
+      const remaining = deadline - Date.now()
+      await pollSleep(Math.min(PORT_POLL_MS, Math.max(1, remaining)))
+      if (startSettled) return
+      if (signal?.aborted) {
+        fail("登录启动已取消")
+        return
+      }
+      const port = readDebugPort(portFile, readFile)
+      if (port > 0) {
+        state.port = port
+        state.ok = true
+        settleStart({ ok: true })
+        return
+      }
+      if (state.childExited) {
+        if (childExitAt === 0) childExitAt = Date.now()
+        if (Date.now() - childExitAt >= childExitGraceMs) {
+          fail("浏览器进程已退出，但没有打开调试端口")
+          return
+        }
+      }
     }
+    if (!startSettled) fail(`浏览器启动超时（${startupTimeoutMs}ms）：没有打开调试端口`)
   }
 
   async function close() {
@@ -222,26 +258,24 @@ export async function launchIsolatedLogin(options = {}) {
       return closeResult
     }
     state.closed = true
-    stopTimer(startupTimer)
-    startupTimer = null
+    try { state.stealthPage?.close() } catch {}
     if (typeof signal?.removeEventListener === "function") {
       signal.removeEventListener("abort", onAbort)
     }
     if (!startSettled) settleStart({ ok: false, error: state.error ?? "登录启动已取消" })
 
     const child = state.child
-    if (state.ok && child && !state.exited && child.exitCode === null && typeof child.kill === "function") {
+    if (state.ok && child && !state.childExited && child.exitCode === null && typeof child.kill === "function") {
       try {
         child.kill()
         closeResult.killed = true
         await waitExit(closeTimeoutMs)
-        if (!state.exited && child.exitCode === null) {
+        if (!state.childExited && child.exitCode === null) {
           try {
             child.kill("SIGKILL")
           } catch {}
         }
-      } catch {
-      }
+      } catch {}
     }
     removeTempDir()
     if (!dirRemoved) removeTempDir()
@@ -275,7 +309,7 @@ export async function launchIsolatedLogin(options = {}) {
       return state.child?.pid ?? null
     },
     get exited() {
-      return state.exited
+      return state.childExited
     },
     get closed() {
       return state.closed
@@ -284,33 +318,33 @@ export async function launchIsolatedLogin(options = {}) {
   }
   handle.cleanup = close
 
-  function fail(message) {
+  function handleAfterFailure(message) {
     state.ok = false
     state.error = message
     return handle
   }
 
   if (typeof url !== "string" || url.trim() === "") {
-    return fail("缺少授权 URL（url 必填）")
+    return handleAfterFailure("缺少授权 URL（url 必填）")
   }
 
   const browser = givenBrowser ?? discoverBrowser()
   state.browser = browser ?? null
   if (!browser || typeof browser.path !== "string" || browser.path === "") {
-    return fail("没有找到可用的 Chromium 浏览器：请先装 Chrome / Edge / Chromium 之一")
+    return handleAfterFailure("没有找到可用的 Chromium 浏览器：请先装 Chrome / Edge / Chromium 之一")
   }
 
   let userDataDir
   try {
     userDataDir = mkdtempImpl(join(tmpdir, TEMP_PREFIX))
   } catch (error) {
-    return fail(`临时 profile 目录创建失败：${errorText(error)}`)
+    return handleAfterFailure(`临时 profile 目录创建失败：${errorText(error)}`)
   }
   state.userDataDir = userDataDir
 
   if (isDailyProfilePath(userDataDir, env)) {
     dirKept = true
-    return fail(`拒绝把日常浏览器 profile 当临时目录使用：${userDataDir}`)
+    return handleAfterFailure(`拒绝把日常浏览器 profile 当临时目录使用：${userDataDir}`)
   }
 
   let args
@@ -318,7 +352,7 @@ export async function launchIsolatedLogin(options = {}) {
     args = buildIsolatedArgs({ userDataDir, url })
   } catch (error) {
     removeTempDir()
-    return fail(errorText(error))
+    return handleAfterFailure(errorText(error))
   }
   state.args = args
 
@@ -327,35 +361,26 @@ export async function launchIsolatedLogin(options = {}) {
     child = spawnImpl(browser.path, args, { stdio: "ignore", windowsHide: false })
   } catch (error) {
     removeTempDir()
-    return fail(`启动浏览器失败：${errorText(error)}`)
+    return handleAfterFailure(`启动浏览器失败：${errorText(error)}`)
   }
   if (!child || typeof child.once !== "function" || typeof child.on !== "function") {
     removeTempDir()
-    return fail("启动浏览器失败：没有拿到子进程句柄")
+    return handleAfterFailure("启动浏览器失败：没有拿到子进程句柄")
   }
   state.child = child
 
-  child.once("spawn", onSpawn)
   child.once("error", onError)
   child.on("exit", onExit)
 
-  startupTimer = startTimer(() => {
-    startupTimer = null
-    const message = `浏览器启动超时（${startupTimeoutMs}ms）`
-    state.error = message
-    try {
-      child.kill()
-    } catch {}
-    removeTempDir()
-    settleStart({ ok: false, error: message })
-  }, startupTimeoutMs)
-
   if (signal) {
-    if (signal.aborted) onAbort()
-    else if (typeof signal.addEventListener === "function") {
+    if (signal.aborted) {
+      onAbort()
+    } else if (typeof signal.addEventListener === "function") {
       signal.addEventListener("abort", onAbort, { once: true })
     }
   }
+
+  void waitForDebugPort()
 
   const started = await startPromise
   if (!started.ok) {
@@ -367,19 +392,18 @@ export async function launchIsolatedLogin(options = {}) {
     return handle
   }
 
-  if (!(await waitForProfile())) {
-    const message = "浏览器没有使用本次的临时 profile（很可能把参数转交给了已运行的实例）"
-    state.ok = false
-    state.error = message
-    try {
-      child.kill()
-    } catch {}
-    removeTempDir()
-    if (typeof signal?.removeEventListener === "function") {
-      signal.removeEventListener("abort", onAbort)
-    }
-    return handle
+  const stealthPage = await preparePage({
+    port: state.port,
+    url,
+    timeoutMs: Math.min(15_000, Math.max(250, startupTimeoutMs)),
+    signal,
+  }).catch(() => null)
+  if (state.closed) {
+    try { stealthPage?.close() } catch {}
+  } else {
+    state.stealthPage = stealthPage
   }
+
   return handle
 }
 
@@ -388,8 +412,8 @@ export const _internal = {
   REQUIRED_FLAGS,
   STARTUP_TIMEOUT_MS,
   CLOSE_TIMEOUT_MS,
-  PROFILE_READY_MS,
-  PROFILE_POLL_MS,
+  PORT_POLL_MS,
+  CHILD_EXIT_GRACE_MS,
   DAILY_PROFILE_PATTERNS,
   activeTimers: () => liveTimers.size,
   isDailyProfilePath,

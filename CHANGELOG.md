@@ -2,14 +2,14 @@
 
 > 每个版本一节，**一条一行**，说用户能感知的变化。发版时打同名 tag。
 
-## 0.2.10 — 2026-12-08
+## 0.2.10 — 2026-12-16
 
-**供应商卡片右上角补上官网链接。**
+**错误响应透传上游状态与正文，登录标记按证据判断，模型条目补齐能力字段。**
 
-- `package.json` 的 `magpie.providers.phanthycode.website` 记为 `https://code.phanthy.com`，
-  `index.mjs` 在建 provider 时把它写进 `cfg.provider.website`（已有值时不覆盖）。
-- `scripts/check.mjs` 增加一条校验：`config.website` 必须与 `package.json` 里声明的一致，
-  免得两处各写一份慢慢漂移。
+- 删除 loader 里的本地状态改写：403/404/429/5xx 不再按关键词改成 404/403/502；402 原样返回并加 `X-Magpie-Sign-In: kept`；裸 401 不写头，只有登录失效证据才写 `expired`。
+- 数据面 `read()` 保留上游状态码与原文，不再把 401 disabled_account 改写成 403；刷新失败的禁用账号直接透传上游错误，去掉自造说明文案。
+- 模型条目补 `modalities`、顶层 `tool_call` 与 `capabilities.output` 五模态布尔字段。
+- 验证：`npm test` 603 项通过；`node scripts/check.mjs` 通过 49 项；`node scripts/check-error-codes.mjs .` 失败 0。
 
 ## 0.2.9 — 2026-12-01
 

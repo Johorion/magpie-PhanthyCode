@@ -182,30 +182,30 @@ test("12 段推理证明用 inference 私钥签：identity / device 都验不过
   assert.equal(verifyCanonical(importPublicKey(record.devicePublicKey), canonical, sent["x-phanthy-proof-signature"]), false)
 })
 
-test("上游对单个模型回 401 → 加 X-Magpie-Sign-In: kept，正文原样", async () => {
+test("上游对单个模型回 401 且无登录证据 → 原样 401，不写登录头", async () => {
   const body = JSON.stringify({ error: { message: "model is not enabled for this account" } })
   const { fetchImpl } = recorder(() => new Response(body, { status: 401, headers: { "content-type": "application/json" } }))
   const loader = await loaderWith(fetchImpl)
 
   const res = await loader.fetch("https://code.phanthy.com/v1/messages", { method: "POST", body: "{}" })
   assert.equal(res.status, 401)
-  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.equal(res.headers.get("x-magpie-sign-in"), null)
   assert.equal(await res.text(), body, "错误正文必须原样交给宿主（R7）")
 })
 
-test("真·登录失效的 401 不加 kept —— 否则这个账号永远刷新不回来", async () => {
-  const { fetchImpl } = recorder(
-    () => new Response(JSON.stringify({ error: { message: "invalid access token" } }), { status: 401 }),
-  )
+test("真·登录失效的 401 写 expired，正文原样", async () => {
+  const body = JSON.stringify({ error: { message: "invalid access token" } })
+  const { fetchImpl } = recorder(() => new Response(body, { status: 401, headers: { "content-type": "application/json" } }))
   const loader = await loaderWith(fetchImpl)
 
   const res = await loader.fetch("https://code.phanthy.com/v1/messages", { method: "POST", body: "{}" })
   assert.equal(res.status, 401)
-  assert.equal(res.headers.get("x-magpie-sign-in"), null)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
+  assert.equal(await res.text(), body)
 })
 
 test("withSignInHint 重建 Response：content-encoding / content-length 必须删掉，正文仍是明文", async () => {
-  const body = JSON.stringify({ error: { message: "model is not enabled for this account" } })
+  const body = JSON.stringify({ error: { message: "invalid access token" } })
   const { fetchImpl } = recorder(
     () =>
       new Response(body, {
@@ -222,7 +222,7 @@ test("withSignInHint 重建 Response：content-encoding / content-length 必须�
   const res = await loader.fetch("https://code.phanthy.com/v1/messages", { method: "POST", body: "{}" })
 
   assert.equal(res.status, 401)
-  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
   assert.equal(res.headers.get("content-encoding"), null, "重建后的正文是明文，不能带 gzip 头")
   assert.equal(res.headers.get("content-length"), null, "长度已变，必须交给运行时重算")
   assert.equal(await res.text(), body, "正文必须原样可读（R7）")

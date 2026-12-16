@@ -106,7 +106,10 @@ test("config() 未登录也声明了模型，且 modalities / 五个 input 布�
     for (const key of ["text", "image", "audio", "video", "pdf"]) {
       assert.equal(typeof model.capabilities.input[key], "boolean", `${id}.capabilities.input.${key} 必须是布尔`)
     }
-    assert.equal(typeof model.capabilities.output.text, "boolean", `${id}.capabilities.output.text 必须是布尔`)
+    for (const key of ["text", "image", "audio", "video", "pdf"]) {
+      assert.equal(typeof model.capabilities.output[key], "boolean", `${id}.capabilities.output.${key} 必须是布尔`)
+    }
+    assert.equal(model.tool_call, true, `${id}.tool_call 必须是布尔`)
     assert.equal("cost" in model, false, `${id} 不能把「不知道价格」写成 cost: 0`)
   }
 })

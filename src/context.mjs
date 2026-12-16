@@ -52,13 +52,14 @@ function buildStaticModels(lookup) {
       status: "active",
       ...(Number.isInteger(context) && context > 0 ? { limit: { context } } : {}),
       modalities: { input: ["text"], output: ["text"] },
+      tool_call: true,
       capabilities: {
         temperature: true,
         reasoning: Array.isArray(efforts) && efforts.length > 0,
         toolcall: true,
         attachment: false,
         input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true },
+        output: { text: true, image: false, audio: false, video: false, pdf: false },
       },
       ...(efforts?.length ? { variants: Object.fromEntries(efforts.map((e) => [e, {}])) } : {}),
     }

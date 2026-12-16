@@ -57,8 +57,5 @@
     "maintenance": "node scripts/check-maintenance.mjs",
     "check:actions": "node scripts/check-actions.mjs",
     "publish:npm": "node scripts/publish-npm.mjs"
-  },
-  "publishConfig": {
-    "access": "public"
   }
 }

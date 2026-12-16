@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { priceOf, isUsable } from "../src/models.mjs"
-import { ApiError, asModelError, read } from "../src/api.mjs"
+import { ApiError, read } from "../src/api.mjs"
 import { QuotaShapeError, toIso, usage, usageWindow } from "../src/quota.mjs"
 
 const MULT_BASE = 3000
@@ -34,19 +34,22 @@ test("models: VIP / 生图 / embedding 不列（选中必报错）", () => {
   assert.equal(isUsable({}), false)
 })
 
-test("api: 模型级错误被翻成 404（透传 4xx 会打死整个账号）", () => {
-  const e = new ApiError("model not found", { status: 400 })
-  assert.equal(asModelError(e).status, 404)
+test("api: read 原样保留非 2xx 状态码，不把 401/403/404/429/5xx 改写成别的状态", async () => {
+  for (const status of [400, 401, 403, 404, 429, 500, 502, 503]) {
+    const res = new Response(JSON.stringify({ error: { message: "upstream text" } }), { status })
+    await assert.rejects(
+      () => read(res, "https://x/y"),
+      (err) => err instanceof ApiError && err.status === status && err.message === "upstream text",
+    )
+  }
 })
 
-test("api: 401 不被改写 —— 那确实是登录失效", () => {
-  const e = new ApiError("unauthorized", { status: 401 })
-  assert.equal(asModelError(e).status, 401)
-})
-
-test("api: 非 ApiError 原样返回", () => {
-  const e = new TypeError("boom")
-  assert.equal(asModelError(e), e)
+test("api: read 对 401 + disabled_account 也保留上游 401 状态", async () => {
+  const res = new Response(JSON.stringify({ error: { code: "disabled_account", message: "This account has been disabled." } }), { status: 401 })
+  await assert.rejects(
+    () => read(res),
+    (err) => err instanceof ApiError && err.status === 401 && err.code === "account_disabled" && err.message === "This account has been disabled.",
+  )
 })
 
 test("api: read 把非 2xx 变成异常（而不是返回一个空对象）", async () => {

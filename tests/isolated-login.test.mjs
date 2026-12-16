@@ -74,7 +74,7 @@ function fakeSpawn({ mode = "spawn", throwError = null, exitOnKill = true } = {}
   return { spawn, calls }
 }
 
-function fakeFs({ firstDir = null, profileExists = true, removeFails = 0 } = {}) {
+function fakeFs({ firstDir = null, port = 12345, removeFails = 0 } = {}) {
   const mkdtempCalls = []
   const removeCalls = []
   let failsLeft = removeFails
@@ -92,9 +92,16 @@ function fakeFs({ firstDir = null, profileExists = true, removeFails = 0 } = {})
       throw new Error("EBUSY: resource busy or locked")
     }
   }
-  const exists = () => profileExists
-  return { mkdtemp, removeDir, exists, mkdtempCalls, removeCalls }
+  const readFile = (file) => {
+    if (port && /DevToolsActivePort$/.test(String(file))) return `${port}\n/devtools/browser/synthetic\n`
+    const error = new Error("ENOENT: no such file or directory")
+    error.code = "ENOENT"
+    throw error
+  }
+  return { mkdtemp, removeDir, readFile, mkdtempCalls, removeCalls }
 }
+
+const idlePreparePage = async () => ({ close() {} })
 
 function launchWith({ fs = fakeFs(), sp = fakeSpawn(), ...options } = {}) {
   return launchIsolatedLogin({
@@ -105,31 +112,35 @@ function launchWith({ fs = fakeFs(), sp = fakeSpawn(), ...options } = {}) {
     spawn: sp.spawn,
     mkdtemp: fs.mkdtemp,
     removeDir: fs.removeDir,
-    exists: fs.exists,
+    readFile: fs.readFile,
+    preparePage: idlePreparePage,
     ...options,
   })
 }
 
-test("启动参数：四个必需开关 + 独立 user-data-dir，不开调试端口、不指定 profile-directory", () => {
+test("启动参数：独立 user-data-dir + 调试端口 + 反自动化开关，URL 最后", () => {
   const args = buildIsolatedArgs({ userDataDir: join(TMP_ROOT, "x"), url: URL_AUTH })
   for (const flag of [
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-extensions",
     "--disable-background-networking",
+    "--exclude-switches=enable-automation",
   ]) {
     assert.ok(args.includes(flag), `缺少必需开关 ${flag}`)
   }
+  assert.ok(!args.includes("--disable-blink-features=AutomationControlled"), "不能带会触发 Chrome 不受支持标记横幅的开关")
   assert.deepEqual(
     args.filter((a) => a.startsWith("--user-data-dir=")),
     [`--user-data-dir=${join(TMP_ROOT, "x")}`],
     "user-data-dir 只能出现一次",
   )
-  assert.equal(args.at(-1), URL_AUTH, "URL 必须是最后一个非开关参数")
-  assert.ok(
-    args.every((a) => !/remote-debugging|inspector|devtools/i.test(a)),
-    "非必要不开 CDP 调试端口",
+  assert.deepEqual(
+    args.filter((a) => a.startsWith("--remote-debugging-port=")),
+    ["--remote-debugging-port=0"],
+    "启动成功只认 DevToolsActivePort，必须开调试端口",
   )
+  assert.equal(args.at(-1), URL_AUTH, "URL 必须是最后一个非开关参数")
   assert.ok(args.every((a) => !a.startsWith("--profile-directory")), "不指定日常 profile 名字")
 })
 
@@ -227,20 +238,22 @@ test("重复 close 幂等：只杀一次、只删一次，cleanup 是 close 的�
   assert.deepEqual(first, { killed: true, removedDir: true })
 })
 
-test("用户自己关掉浏览器后临时目录自动清掉；随后 close 不再杀进程", async () => {
+test("启动成功后启动器退出不再当作浏览器退出：不删 profile，由 close 收尾", async () => {
   const fs = fakeFs()
   const sp = fakeSpawn()
   const baseline = _internal.activeTimers()
   const h = await launchWith({ fs, sp })
+  assert.equal(h.ok, true)
 
   sp.calls[0].child.emitExit(0, null)
   assert.equal(h.exited, true)
-  assert.equal(fs.removeCalls.length, 1, "退出即清目录，不留垃圾")
+  assert.equal(h.ok, true, "启动器退出不等于浏览器退出，已就绪的会话保持可用")
+  assert.equal(fs.removeCalls.length, 0, "不能在浏览器可能仍在运行时删掉 profile")
 
   await h.close()
   assert.equal(h.closed, true)
-  assert.equal(sp.calls[0].child.killCount, 0, "已经退出的进程不再 kill")
-  assert.equal(fs.removeCalls.length, 1, "不重复删")
+  assert.equal(sp.calls[0].child.killCount, 0, "启动器已退出，不再 kill")
+  assert.equal(fs.removeCalls.length, 1, "close 负责清理")
   assert.equal(_internal.activeTimers(), baseline)
 })
 
@@ -259,15 +272,15 @@ test("关窗时进程赖着不走：有界等待后补 SIGKILL，并清掉目录
   assert.equal(_internal.activeTimers(), baseline, "有界等待用的是会清掉的定时器")
 })
 
-test("启动后校验：profile 没被用上（单实例浏览器转交参数）→ 按启动失败收掉，不谎报隔离", async () => {
-  const fs = fakeFs({ profileExists: false })
+test("调试端口没出现（可能把参数转交给已运行实例）→ 启动失败并收掉临时目录", async () => {
+  const fs = fakeFs({ port: null })
   const sp = fakeSpawn()
   const baseline = _internal.activeTimers()
-  const h = await launchWith({ fs, sp, profileReadyMs: 60 })
+  const h = await launchWith({ fs, sp, startupTimeoutMs: 80 })
 
-  assert.equal(h.ok, false, "进程起来过，但这不等于 profile 被用上了")
-  assert.match(h.error, /没有使用本次的临时 profile/)
-  assert.equal(sp.calls[0].child.killCount, 1, "转交后残留的进程要收掉")
+  assert.equal(h.ok, false, "进程起来过，但这不等于调试端口可用")
+  assert.match(h.error, /调试端口/)
+  assert.equal(sp.calls[0].child.killCount, 1, "起不来的进程要收掉")
   assert.deepEqual(fs.removeCalls, [h.userDataDir], "转交用的临时目录也要清")
   assert.equal(_internal.activeTimers(), baseline, "轮询定时器不许留下")
 })
@@ -316,7 +329,7 @@ test("spawn 同步抛错：同样清理并返回失败句柄", async () => {
 })
 
 test("启动超时有界：超时即杀掉半启动进程并清理，不遗留定时器", async () => {
-  const fs = fakeFs()
+  const fs = fakeFs({ port: null })
   const sp = fakeSpawn({ mode: "hung" })
   const baseline = _internal.activeTimers()
   const h = await launchWith({ fs, sp, startupTimeoutMs: 25 })
@@ -329,7 +342,7 @@ test("启动超时有界：超时即杀掉半启动进程并清理，不遗留�
 })
 
 test("取消信号（abort）：启动中断、清理干净、不留定时器", async () => {
-  const fs = fakeFs()
+  const fs = fakeFs({ port: null })
   const sp = fakeSpawn({ mode: "hung" })
   const baseline = _internal.activeTimers()
   const controller = new AbortController()
@@ -363,6 +376,7 @@ test("找不到浏览器 / 缺 url：直接失败，不建目录、不 spawn", a
     spawn: sp.spawn,
     mkdtemp: fs.mkdtemp,
     removeDir: fs.removeDir,
+    readFile: fs.readFile,
   })
   assert.equal(noBrowser.ok, false)
   assert.match(noBrowser.error, /Chromium|浏览器/)
@@ -381,7 +395,8 @@ test("未显式给 browser 时用注入的 findBrowser 发现路径（复用 bro
     spawn: sp.spawn,
     mkdtemp: fs.mkdtemp,
     removeDir: fs.removeDir,
-    exists: fs.exists,
+    readFile: fs.readFile,
+    preparePage: idlePreparePage,
   })
   assert.equal(h.ok, true)
   assert.equal(sp.calls[0].command, BROWSER.path)
@@ -409,14 +424,14 @@ test("并发登录各自隔离：三个目录互不相同，关一个不影响�
   assert.deepEqual([...fs.removeCalls].sort(), [...dirs].sort())
 })
 
-test("源码边界：不启用调试端口 / 不取 Cookie / 不复制 profile；导出只有函数 + _internal", () => {
+test("源码边界：启动只认 DevToolsActivePort / 不取 Cookie / 不复制 profile；导出只有函数 + _internal", () => {
   const source = readFileSync(fileURLToPath(new URL("../src/isolated-login.mjs", import.meta.url)), "utf8")
   const code = source
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/^\s*\/\/.*$/gm, "")
     .replace(/\s+\/\/[^\n]*$/gm, "")
 
-  assert.ok(!/remote-debugging/i.test(code), "不许出现调试端口开关")
+  assert.ok(/DevToolsActivePort/.test(code), "启动成功必须看调试端口文件")
   assert.ok(!/getAllCookies|Network\.enable/i.test(code), "不许取 Cookie")
   assert.ok(!/chromiumLogin|cdpCookies|selectCookies/.test(code), "不许复用取 Cookie 的通路")
   assert.ok(!/localStorage|local storage/i.test(code), "不碰 LocalStorage")

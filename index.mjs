@@ -19,7 +19,6 @@ import { ensureInstallationReady, isInstallationReady, refreshInferenceToken } f
 import { launchIsolatedLogin } from "./src/isolated-login.mjs"
 import { detectLocalLogin, readImportedAccess, summarizeDetection } from "./src/local-import.mjs"
 import {
-  CODES,
   OFFICIAL_APP_VERSION,
   OFFICIAL_CLIENT_SOURCE,
   OFFICIAL_INFERENCE_UA,
@@ -57,15 +56,17 @@ import {
 } from "./src/proof.mjs"
 import { QuotaShapeError } from "./src/quota.mjs"
 import { createRefreshLock } from "./src/refresh-lock.mjs"
-import { rewriteRefusal, isAccountDisabled } from "./src/status.mjs"
 import { buildUsageReport } from "./src/usage-windows.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
 
 const ANTHROPIC_VERSION = "2023-06-01"
 
-const SIGN_IN_EXPIRED_MESSAGE =
-  "登录已失效：refresh_token 被服务端拒绝。若是登录过期，请重新登录；" +
-  "若网页登录页显示「此账户已被禁用」，则是账号被服务端禁用 —— 重登不会恢复，请换号或联系客服。"
+const SIGN_IN_EXPIRED_MESSAGE = "登录已失效（本地策略）"
+
+function signInMessageOf(error) {
+  const message = String(error?.message ?? "").trim()
+  return message || SIGN_IN_EXPIRED_MESSAGE
+}
 
 
 const INVITE_MODE_KEY = "invite_mode"
@@ -308,14 +309,6 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
                 launch = { ok: false, error: String(launchError?.message ?? launchError) }
               }
               const isolated = Boolean(launch?.ok)
-              if (isolated) {
-                launch.child?.once?.("exit", () => {
-                  stopResumeTimers()
-                  try {
-                    listener.close()
-                  } catch {}
-                })
-              }
 
               let resumeScheduled = false
               if (isolated && typeof launch?.userDataDir === "string" && launch.userDataDir !== "") {
@@ -496,16 +489,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
             metadata,
           }
         } catch (error) {
-          const text = `${error?.code ?? ""} ${error?.message ?? ""} ${JSON.stringify(error?.body ?? "")}`
-          if (isAccountDisabled(text)) {
-            throw new ApiError(
-              "账号已被服务端禁用（disabled_account），这不是登录过期 —— " +
-                "重新登录不会恢复；请换号，或联系 PhanthyCode 客服申诉。" +
-                (error?.message ? ` 上游原文：${String(error.message).slice(0, 200)}` : ""),
-              { status: 403, code: CODES.accountDisabled, body: error?.body },
-            )
-          }
-          if (isCredentialRejected(error)) throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
+          if (isCredentialRejected(error)) throw asSignInExpired(signInMessageOf(error))
           throw error
         }
       },
@@ -685,8 +669,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
               res = await send()
             }
 
-            const classified = await rewriteRefusal(res, { statuses: [400, 401, 402, 403, 422] })
-            return await withSignInHint(classified)
+            return await withSignInHint(res)
           },
         }
       },
@@ -714,7 +697,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
           )
         } catch (error) {
           if (error instanceof QuotaShapeError) throw error
-          if (isAuthFailure(error)) return { error: SIGN_IN_EXPIRED_MESSAGE, windows: [] }
+          if (isAuthFailure(error)) return { error: signInMessageOf(error), windows: [] }
           return { error: String(error?.message ?? error), windows: [] }
         }
 
@@ -736,7 +719,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
             try {
               installation = await ensureInstallationReady({ account, auth, fetchImpl })
             } catch (error) {
-              if (isAuthFailure(error)) throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
+              if (isAuthFailure(error)) throw asSignInExpired(signInMessageOf(error))
               return { outcome: "failed", message: checkinFailureMessage(error) }
             }
           }
@@ -784,7 +767,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
           }
 
           const result = await daily.claim(auth, identity)
-          if (result.outcome === "signIn") throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
+          if (result.outcome === "signIn") throw asSignInExpired(result.message || SIGN_IN_EXPIRED_MESSAGE)
           if (result.outcome === "claimed" || result.outcome === "done") {
             let credit = result.credit
             let streak = result.streak
@@ -839,7 +822,7 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
             return models
           })
         } catch (error) {
-          if (isAuthFailure(error)) throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
+          if (isAuthFailure(error)) throw asSignInExpired(signInMessageOf(error))
           return catalogCache.lastSnapshot(cacheKey) ?? staticModels()
         }
       },
@@ -1136,18 +1119,25 @@ export const PhanthyCodeAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   async function withSignInHint(res) {
     const status = Number(res?.status)
-    if (status !== 401 && status !== 403) return res
-
+    if (status === 402) {
+      const headers = new Headers(res.headers)
+      headers.set("x-magpie-sign-in", "kept")
+      return new Response(res.body, {
+        status,
+        statusText: res.statusText,
+        headers,
+      })
+    }
+    if (status !== 401) return res
     let text = ""
     try {
       text = await res.clone().text()
     } catch {
-      text = ""
+      return res
     }
-    if (isLoginBroken(status, text)) return res
-
+    if (!isLoginBroken(status, text)) return res
     const headers = new Headers(res.headers)
-    headers.set("x-magpie-sign-in", "kept")
+    headers.set("x-magpie-sign-in", "expired")
     headers.delete("content-encoding")
     headers.delete("content-length")
     return new Response(text === "" ? null : text, {

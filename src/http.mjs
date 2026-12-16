@@ -1,6 +1,6 @@
 import os from "node:os"
 
-import { isAccountDisabled, isModelUnserved } from "./status.mjs"
+import { isAccountDisabled, isLoginExpiredText } from "./status.mjs"
 
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
@@ -178,13 +178,9 @@ export function retryAfter(response, attempt = 0, { now = Date.now } = {}) {
 }
 
 export function isLoginBroken(status, body) {
-  const text = errorText(body).toLowerCase()
+  const code = Number(status)
+  if (code !== 401 && code !== 403) return false
+  const text = errorText(body)
   if (isAccountDisabled(text)) return false
-  if (Number(status) === 401) {
-    const authish = /token|key|session|login|登录/.test(text)
-    if (authish) return true
-    return !isModelUnserved(text)
-  }
-  if (Number(status) === 403) return /not_logged_in|login|session|csrf|登录|未登录/.test(text)
-  return false
+  return isLoginExpiredText(text)
 }

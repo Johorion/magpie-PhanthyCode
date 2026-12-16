@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 
+import { findChromiumBrowser } from "./browser-runtime.mjs"
+
 const WIN_EXES = [
   "chrome.exe",
   "360ChromeX.exe",
@@ -160,6 +162,11 @@ function discoverBrowser({ platform = process.platform, env = process.env, exist
   return browserCandidates({ platform, env, lookup }).find((b) => exists(b.path)) ?? null
 }
 
+function browserFromExecutablePath(executablePath) {
+  const base = String(executablePath).split(/[\\/]/).pop() || executablePath
+  return { name: base.replace(/\.exe$/i, ""), path: executablePath }
+}
+
 let defaultBrowserCache = null
 let defaultBrowserCached = false
 
@@ -171,12 +178,15 @@ export function resetBrowserCache() {
 export function findBrowser(options) {
   if (options !== undefined) return discoverBrowser(options)
   if (defaultBrowserCached) return defaultBrowserCache
-  const found = discoverBrowser({
-    platform: process.platform,
-    env: process.env,
-    exists: existsSync,
-    lookup: registryAppPath,
-  })
+  const nativeExecutable = findChromiumBrowser()
+  const found = nativeExecutable
+    ? browserFromExecutablePath(nativeExecutable)
+    : discoverBrowser({
+        platform: process.platform,
+        env: process.env,
+        exists: existsSync,
+        lookup: registryAppPath,
+      })
   if (found) {
     defaultBrowserCache = found
     defaultBrowserCached = true

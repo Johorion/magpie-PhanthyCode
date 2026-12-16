@@ -53,6 +53,11 @@ test("目录条目：模态不猜（text-only），倍率不从 credits 反推",
       assert.equal(typeof model.capabilities.input[key], "boolean", `${id}.input.${key} 必须显式布尔`)
     }
     assert.equal(model.capabilities.input.image, false, "目录没给模态就按 text-only，不继承别的模型")
+    for (const key of ["text", "image", "audio", "video", "pdf"]) {
+      assert.equal(typeof model.capabilities.output[key], "boolean", `${id}.output.${key} 必须显式布尔`)
+    }
+    assert.equal(model.tool_call, true)
+    assert.deepEqual(model.modalities, { input: ["text"], output: ["text"] })
     assert.equal(typeof model.rate, "number", `目录有 pricing 就必须写 rate（卡片上的 0.38x）`)
     if ("free" in model) {
       assert.equal(model.free, true, `${id}: free 只能是 true 或不存在`)

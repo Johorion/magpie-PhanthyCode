@@ -621,11 +621,11 @@ magpie 画额度条与智能路由都读 `usage().windows`：
 超时：数据面 10 秒，对话面 120 秒（流式另算）。429 的 `Retry-After` 支持秒数与
 HTTP-date；缺省退避 5s → 20s → 20s，全部钳制在 1–60 秒。
 
-`402` 与 `403` 如实交给宿主，不改写成 401。正文命中
-`/model_not_allowed|not allowed for this plan/` 或 `402` 且 code 不是
-`insufficient_credits` 时，按「模型不在套餐内」处理，落 404 `model_not_found`，
-只搁置这个模型。`account_disabled` / `account_frozen` / `disabled_account` 落 403
-并保留账号（`X-Magpie-Sign-In: kept`），重登不会恢复。
+`402` 与 `403` 如实交给宿主，不改写成 401，也不按正文关键词改写状态码或正文。
+非 2xx 原样透传状态、正文与必要头：402 加 `X-Magpie-Sign-In: kept`；401 仅在正文
+有登录失效证据时加 `expired`，裸 401 不写头；403/404/429/5xx 原样返回，429 保留
+`Retry-After`。`account_disabled` / `account_frozen` / `disabled_account` 不改写为
+403，直接交给宿主判断。
 
 ---
 

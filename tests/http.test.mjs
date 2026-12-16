@@ -207,15 +207,21 @@ for (const message of unservedModelMessages) {
   })
 }
 
-test("isLoginBroken 的 401 鉴权文案优先于模型错误", () => {
+test("裸 401 与没有登录证据的 401 不算登录失效", () => {
+  assert.equal(isLoginBroken(401, ""), false)
+  assert.equal(isLoginBroken(401, { message: "unauthorized" }), false)
+  assert.equal(isLoginBroken(401, { message: "model permission denied" }), false)
+})
+
+test("401 带明确登录失效证据才算登录失效", () => {
   for (const message of unservedModelMessages) {
     assert.equal(isLoginBroken(401, { message: `${message}: invalid token` }), true)
   }
-  assert.equal(isLoginBroken(401, { message: "model access denied: invalid token" }), true)
   assert.equal(isLoginBroken("401", { message: "session expired" }), true)
+  assert.equal(isLoginBroken(401, { error: { code: "session_expired", message: "token expired" } }), true)
 })
 
-test("isLoginBroken 仅对明确登录文本的 403 判定 expired", () => {
+test("isLoginBroken 仅对明确登录文本的 403 判定登录失效", () => {
   assert.equal(isLoginBroken(403, { message: "not_logged_in" }), true)
   assert.equal(isLoginBroken(403, { message: "CSRF validation failed" }), true)
   assert.equal(isLoginBroken(403, { message: "未登录" }), true)

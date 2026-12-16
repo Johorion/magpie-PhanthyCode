@@ -41,8 +41,7 @@ export async function read(res, url = "") {
     const code = KNOWN_CODES.has(upstreamCode) ? upstreamCode : errorCodeFor(res.status, body)
     const message =
       String(body?.error?.message ?? body?.message ?? body?.detail ?? "").trim() || `HTTP ${res.status}`
-    const status = code === CODES.accountDisabled ? 403 : res.status
-    throw Object.assign(new ApiError(message, { status, code, url, body }), {
+    throw Object.assign(new ApiError(message, { status: res.status, code, url, body }), {
       upstreamCode,
       vendorStatus: res.status,
     })
@@ -94,18 +93,6 @@ export async function get(path, auth, { timeout = TIMEOUT.short, method = "GET",
     signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
   })
   return read(res, url)
-}
-
-export function asModelError(e, modelId = "") {
-  if (!(e instanceof ApiError)) return e
-  const looksLikeModel = /model|模型|not found|不存在|no access|未开通/i.test(String(e.message))
-  if (looksLikeModel) {
-    return Object.assign(
-      new ApiError(e.message, { status: 404, code: CODES.modelNotFound, url: e.url, body: e.body }),
-      { modelId },
-    )
-  }
-  return e
 }
 
 export function asSignInExpired(message = "登录已失效") {

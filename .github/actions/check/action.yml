@@ -1,6 +1,6 @@
 name: magpie plugin check
 description: Run this plugin's rule check (scripts/check.mjs) against a provider plugin in the workspace. Exit code 0 = compliant.
-author: magpie-PhanthyCode
+author: Johorion
 
 # 用法（在同一个仓库里）：
 #
